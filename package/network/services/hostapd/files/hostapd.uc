@@ -1218,6 +1218,37 @@ function iface_macaddr_move(phydev, config, old_config, bss_list_cfg)
 	return true;
 }
 
+// Whether apsta_state can leave the AP of a radio running while its station
+// is not connected. That holds while the station is down or joins on the
+// channel the AP runs on: only a join on another channel needs the radio.
+// Interfaces whose AP may not be (re)started from here keep the old
+// behaviour of waiting for the station: full-MAC devices, MLD APs, and an AP
+// that has not run yet without a fixed, non-DFS channel to start on.
+function apsta_keep_ap(config, iface, args)
+{
+	if (!args.keep_ap || phy_is_fullmac(config.phy))
+		return false;
+
+	for (let bss in config.bss)
+		if (bss.mld_ap)
+			return false;
+
+	if (iface.state() != "ENABLED" || iface.csa_in_progress())
+		return false;
+
+	let running = iface.freq_running();
+	if (args.frequency && running?.frequency != args.frequency)
+		return false;
+
+	if (!running && (!config.radio.frequency ||
+			 iface_channel_is_dfs(config.radio)))
+		return false;
+
+	// A BSS added with start_disabled reports ENABLED without beaconing.
+	// Starting it on the channel it runs on is a no-op once it beacons.
+	return !!iface.start(running);
+}
+
 // A failed start leaves the interface DISABLED until a restart. apsta_state
 // can also leave it DISABLED, while it waits for its station.
 function iface_start_failed(name)
@@ -2534,6 +2565,7 @@ let main_obj = {
 			csa: true,
 			csa_count: 0,
 			no_link: true,
+			keep_ap: true,
 		},
 		call: function(req) {
 			let phy = phy_name(req.args.phy, req.args.radio);
@@ -2549,6 +2581,11 @@ let main_obj = {
 				return 0;
 
 			if (!req.args.up) {
+				if (apsta_keep_ap(config, iface, req.args)) {
+					delete hostapd.data.apsta_stopped[phy];
+					return 0;
+				}
+
 				delete hostapd.data.apsta_freq[phy];
 				hostapd.data.apsta_stopped[phy] = true;
 				iface.stop();
